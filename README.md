@@ -111,6 +111,71 @@ the familiar pattern for the galactic centre. Worth confirming once against an
 in-game signal booster reading; if your build ever disagrees, the four offset
 constants are at the top of `nms_location_logger.py`.
 
+## Fleet tracker (optional)
+
+Set `updateurl = Y` in the `[fleet]` section of `config.ini` and every time a
+location is logged, the app also sends it to a fleet-tracking URL:
+
+```
+https://fleet.nms-agt.com/?travellerName=...&password=...&coordinate=...&galaxyNumber=...&fleetName=...&fleetType=...&status=...&notes=...
+```
+
+Field rules, enforced when the config is loaded (invalid values are logged
+as a warning and replaced with the default shown):
+
+| Field | Rule | If missing/invalid |
+|---|---|---|
+| `travellername` | up to 42 characters | `updateurl` is forced to `N` |
+| `password` | exactly 5 alphanumeric characters | `updateurl` is forced to `N` |
+| `fleetname` | up to 42 characters | `"Null"` |
+| `fleettype` | one of `Explorer`, `Shuttle`, `Fighter`, `Hauler`, `Exotic`, `Living Ship`, `Solar`, `Sentinel`, `Freighter`, `Corvette` (case-insensitive) | `"Null"` |
+| `status` | up to 25 characters | `"Null"` |
+| `updateurl` | `Y` or `N` (case-insensitive) | `N` |
+
+`notes` is not a config setting — it's read automatically from the save
+file's own save-summary text (see below) each time a location is logged, up
+to 50 characters, defaulting to `"Null"` if it can't be read.
+
+The URL is sent with a 10-second timeout (configurable as
+`url_timeout_seconds` under `[advanced]`). If the send fails - no internet,
+server down, timeout - it's logged as a warning and the app carries on
+normally; it never stops the location log from being written.
+
+### Fleet tracker request log
+
+Every send attempt - success or failure - is also recorded in
+`FleetTrackerSendRequest.log`, created next to your main `output_file`. Each
+line has the timestamp, the exact URL that was sent, and the outcome:
+
+```
+2026-09-24 15:57:20 | https://fleet.nms-agt.com/?travellerName=... | HTTP 200
+2026-09-24 15:58:20 | https://fleet.nms-agt.com/?travellerName=... | HTTP 500 (error response)
+2026-09-24 15:59:20 | https://fleet.nms-agt.com/?travellerName=... | No response received (<urlopen error ...>)
+```
+
+"HTTP 200" etc. is the status code the server actually returned. "No
+response received" means the request never got a reply at all - no
+internet, DNS failure, connection refused, or timeout - so you can tell that
+apart from the server replying with an error.
+
+### About the "notes" value
+
+This is the game's own save-summary text: the line shown on the file-select/
+loading screen. It's read directly from the save file, not typed into
+`config.ini`. Note that this text is whatever the game currently has set for
+that context - in practice this is often the name of the base, freighter, or
+ship the player is at/aboard, not necessarily the star system's name. It's
+included here verbatim because that's what the field actually is; treat it
+as informational context, not a system name.
+
+The obfuscated key for this field is set in `config.ini` under
+`[advanced] save_summary_key` (default `vxi`, correct as of the game version
+this was built against). Hello Games changes this obfuscation on some
+updates; if `notes` always comes back `"Null"`, that key likely needs
+updating - open a save file with a JSON viewer and look for a short,
+human-readable string directly inside `PlayerStateData`.
+
+
 ## Galaxy names
 
 The first 32 galaxy names are built in; anything beyond that logs as

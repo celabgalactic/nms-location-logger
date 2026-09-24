@@ -15,11 +15,23 @@ import os
 import struct
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "NMS Location Logger"
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.01"
+
+# Allowed fleetType values (case-insensitive on input; this is the canonical
+# casing used when the value is sent on).
+FLEET_TYPES = [
+    "Explorer", "Shuttle", "Fighter", "Hauler", "Exotic",
+    "Living Ship", "Solar", "Sentinel", "Freighter", "Corvette",
+]
+
+FLEET_UPDATE_URL_BASE = "https://fleet.nms-agt.com/"
 
 # NMS save container: repeating 16-byte chunk header then LZ4-block payload.
 NMS_MAGIC = 0xFEEDA1E5
@@ -269,30 +281,51 @@ def _read_universe_address(node):
     }
 
 
-def _find_universe_addresses(node, through_list=False, depth=0):
+def _find_universe_addresses(node, parent=None, through_list=False, depth=0):
     """
     Walk the whole tree (dicts and lists, any depth) and yield every
     UniverseAddress-shaped dict found, tagged with:
       - depth: how many dict/list steps down from the save root
-      - order: a tuple capturing the key-order path, so entries that appear
-               earlier in the JSON (i.e. declared earlier in the game's
-               struct) sort first
       - through_list: True if any ancestor was a list element rather than a
                plain dict field. Save-history / base-building / teleport-log
                entries are almost always stored as lists, so these are
                deprioritised - the player's *current* UniverseAddress is a
                direct struct field.
+      - node: the UniverseAddress-shaped dict itself.
+      - parent: the dict that directly holds it (None if reached through a
+               list). For the player's own UniverseAddress this parent is
+               PlayerStateData, which lets other fields (e.g. SaveSummary)
+               be recovered from the same container.
     """
     if isinstance(node, dict):
         if _is_universe_address(node):
-            yield (depth, through_list, node)
+            yield (depth, through_list, node, parent)
             return  # a UniverseAddress dict has no further nested addresses
-        for index, (_key, value) in enumerate(node.items()):
+        for _key, value in node.items():
             yield from _find_universe_addresses(
-                value, through_list, depth + 1)
+                value, node, through_list, depth + 1)
     elif isinstance(node, list):
         for item in node:
-            yield from _find_universe_addresses(item, True, depth + 1)
+            yield from _find_universe_addresses(item, None, True, depth + 1)
+
+
+def _find_player_candidates(save):
+    """
+    Shared search used by both find_player_address() and
+    find_player_state_dict(): ranks every UniverseAddress-shaped dict in the
+    save by (1) reached only through dict fields, never a list, then
+    (2) shallowest depth - the player's live UniverseAddress is a direct
+    struct field, unlike base-building/teleport history which is list-based.
+    Returns the sorted candidate list: (depth, through_list, node, parent).
+    """
+    if not isinstance(save, dict):
+        raise ValueError("unexpected save structure")
+    candidates = list(_find_universe_addresses(save))
+    if not candidates:
+        raise ValueError(
+            "could not locate the player's UniverseAddress in the save")
+    candidates.sort(key=lambda c: (c[1], c[0]))  # through_list, then depth
+    return candidates
 
 
 def find_player_address(save):
@@ -300,37 +333,45 @@ def find_player_address(save):
     Find PlayerStateData.UniverseAddress without relying on obfuscated key
     names (they change between game versions) and without assuming a fixed
     nesting depth (some save formats wrap PlayerStateData inside an extra
-    container).
-
-    A save typically contains many UniverseAddress-shaped dicts - base
-    building history, teleport endpoints, freighter position, etc. - so a
-    plain "find any match" is not enough. Preference order:
-      1. Reached only through dict fields (never through a list) - history/
-         base entries are stored as lists, the live player state is not.
-      2. Shallowest match.
-      3. Earliest in JSON key order (the game serialises UniverseAddress as
-         one of the first fields of PlayerStateData).
+    container). See _find_universe_addresses() for the ranking rules.
     """
-    if not isinstance(save, dict):
-        raise ValueError("unexpected save structure")
-
     # Fast path for unobfuscated / manually-edited saves.
-    psd = save.get("PlayerStateData")
-    if isinstance(psd, dict) and _is_universe_address(psd.get("UniverseAddress")):
-        return _read_universe_address(psd["UniverseAddress"])
+    if isinstance(save, dict):
+        psd = save.get("PlayerStateData")
+        if isinstance(psd, dict) and _is_universe_address(
+                psd.get("UniverseAddress")):
+            return _read_universe_address(psd["UniverseAddress"])
 
-    candidates = list(_find_universe_addresses(save))
-    if not candidates:
-        raise ValueError(
-            "could not locate the player's UniverseAddress in the save")
-
-    candidates.sort(key=lambda c: (c[1], c[0]))  # through_list, then depth
-    _depth, through_list, node = candidates[0]
+    candidates = _find_player_candidates(save)
+    _depth, through_list, node, _parent = candidates[0]
     if through_list:
         say("Only found UniverseAddress entries inside list containers; "
             "using the first one, but this save format may need a closer "
             "look.", "WARN")
     return _read_universe_address(node)
+
+
+def find_player_state_dict(save):
+    """
+    Return the PlayerStateData dict itself (the parent of the player's live
+    UniverseAddress), or None if it can't be identified reliably - e.g. the
+    only matches found were inside list containers, in which case there is
+    no trustworthy "PlayerStateData" parent to point to.
+    """
+    if isinstance(save, dict):
+        psd = save.get("PlayerStateData")
+        if isinstance(psd, dict) and _is_universe_address(
+                psd.get("UniverseAddress")):
+            return psd
+
+    try:
+        candidates = _find_player_candidates(save)
+    except ValueError:
+        return None
+    _depth, through_list, _node, parent = candidates[0]
+    if through_list or parent is None:
+        return None
+    return parent
 
 
 def sanity_check(addr):
@@ -397,6 +438,39 @@ def load_galaxy_list(base_dir):
 
 
 # --------------------------------------------------------------------------
+# Save summary ("notes") extraction
+# --------------------------------------------------------------------------
+
+# The game's own save-select-screen summary text lives directly on
+# PlayerStateData under an obfuscated key that is stable for a given game
+# build but changes between updates (Hello Games re-obfuscates on release).
+# 'vxi' is correct as of the game version this was written against.
+# If a future update changes it, override save_summary_key in config.ini
+# under [advanced] rather than needing a code change.
+DEFAULT_SAVE_SUMMARY_KEY = "vxi"
+
+
+def extract_notes(save, cfg, max_len=50):
+    """
+    Best-effort read of the save's SaveSummary text (what the game shows on
+    the file-select/loading screen) for use as the 'notes' value. Returns
+    None if it can't be found, so the caller can fall back to "Null".
+    """
+    psd = find_player_state_dict(save)
+    if not psd:
+        return None
+    value = psd.get(cfg.save_summary_key)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > max_len:
+        text = text[:max_len]
+    return text
+
+
+# --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
 
@@ -418,7 +492,66 @@ DEFAULT_CONFIG = {
         "log_only_on_change": "false",
         "write_header": "true",
     },
+    "fleet": {
+        "travellername": "",
+        "password": "",
+        "fleetname": "",
+        "fleettype": "",
+        "status": "",
+        "updateurl": "N",
+    },
+    "advanced": {
+        "save_summary_key": DEFAULT_SAVE_SUMMARY_KEY,
+        "url_timeout_seconds": "10",
+    },
 }
+
+
+# --------------------------------------------------------------------------
+# Fleet-tracker config field validation
+# --------------------------------------------------------------------------
+
+def _clip(value, max_len, field_name):
+    """Truncate value to max_len characters, warning if it had to."""
+    if value is not None and len(value) > max_len:
+        say("{} is longer than {} characters; truncating."
+            .format(field_name, max_len), "WARN")
+        return value[:max_len]
+    return value
+
+
+def _validate_password(raw):
+    """Must be exactly 5 alphanumeric characters. Returns None if not."""
+    if raw is None or raw == "":
+        return None
+    if len(raw) == 5 and raw.isalnum():
+        return raw
+    say("password in config.ini must be exactly 5 alphanumeric characters; "
+        "ignoring the value provided.", "WARN")
+    return None
+
+
+def _validate_fleet_type(raw):
+    """Case-insensitive match against FLEET_TYPES. Returns None if no match."""
+    if not raw:
+        return None
+    for canonical in FLEET_TYPES:
+        if raw.strip().lower() == canonical.lower():
+            return canonical
+    say("fleetType '{}' is not one of: {}; ignoring it."
+        .format(raw, ", ".join(FLEET_TYPES)), "WARN")
+    return None
+
+
+def _validate_yn(raw):
+    """Must be Y or N (any case). Anything else, including missing, is N."""
+    if raw:
+        upper = raw.strip().upper()
+        if upper in ("Y", "N"):
+            return upper
+        say("updateURL must be Y or N; got '{}' - defaulting to N."
+            .format(raw), "WARN")
+    return "N"
 
 
 class Config(object):
@@ -441,7 +574,16 @@ class Config(object):
         self.output_file = Path(os.path.expandvars(
             p.get("output_file").strip()))
 
-        self.interval_minutes = max(0.1, s.getfloat("interval_minutes"))
+        MIN_INTERVAL_MINUTES = 5.0
+        requested_interval = s.getfloat("interval_minutes")
+        if requested_interval < MIN_INTERVAL_MINUTES:
+            say("interval_minutes = {} is below the {:.0f}-minute minimum; "
+                "using {:.0f} minutes instead."
+                .format(requested_interval, MIN_INTERVAL_MINUTES,
+                        MIN_INTERVAL_MINUTES), "WARN")
+            self.interval_minutes = MIN_INTERVAL_MINUTES
+        else:
+            self.interval_minutes = requested_interval
         self.lock_retry_seconds = max(1.0, s.getfloat("lock_retry_seconds"))
         self.initial_backoff = max(0.05, s.getfloat("initial_backoff_seconds"))
         self.max_backoff = max(self.initial_backoff,
@@ -450,6 +592,36 @@ class Config(object):
         self.timestamp_format = o.get("timestamp_format")
         self.log_only_on_change = o.getboolean("log_only_on_change")
         self.write_header = o.getboolean("write_header")
+
+        fl = parser["fleet"]
+        adv = parser["advanced"]
+
+        travellername = fl.get("travellername", "").strip() or None
+        self.travellername = _clip(travellername, 42, "travellername")
+
+        self.password = _validate_password(fl.get("password", "").strip())
+
+        fleetname = fl.get("fleetname", "").strip() or None
+        self.fleetname = _clip(fleetname, 42, "fleetName") or "Null"
+
+        self.fleettype = _validate_fleet_type(
+            fl.get("fleettype", "").strip()) or "Null"
+
+        status = fl.get("status", "").strip() or None
+        self.status = _clip(status, 25, "status") or "Null"
+
+        credentials_ok = self.travellername is not None and self.password is not None
+        requested_update = _validate_yn(fl.get("updateurl", "").strip())
+        if requested_update == "Y" and not credentials_ok:
+            say("updateURL was Y but travellername and/or password is "
+                "missing/invalid; forcing updateURL to N.", "WARN")
+            self.update_url = "N"
+        else:
+            self.update_url = requested_update
+
+        self.save_summary_key = (
+            adv.get("save_summary_key", "").strip() or DEFAULT_SAVE_SUMMARY_KEY)
+        self.url_timeout_seconds = max(1.0, adv.getfloat("url_timeout_seconds"))
 
 
 # --------------------------------------------------------------------------
@@ -563,6 +735,81 @@ def build_line(cfg, save_path, addr):
 
 
 # --------------------------------------------------------------------------
+# Fleet-tracker URL update
+# --------------------------------------------------------------------------
+
+FLEET_REQUEST_LOG_FILENAME = "FleetTrackerSendRequest.log"
+
+
+def append_fleet_request_log(cfg, timestamp_str, url, status_text):
+    """
+    Record every fleet-tracker send attempt: timestamp, the exact URL sent,
+    and either the HTTP response status or a clear "no response" note.
+    Lives next to the main output_file, filename is fixed.
+    """
+    log_path = cfg.output_file.parent / FLEET_REQUEST_LOG_FILENAME
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    new_file = not log_path.exists() or log_path.stat().st_size == 0
+    with open(log_path, "a", encoding="utf-8", newline="\r\n") as fh:
+        if new_file:
+            fh.write("# {} v{} - fleet tracker request log started {}\n"
+                      .format(APP_NAME, APP_VERSION, timestamp_str))
+            fh.write("# Timestamp | URL Sent | Response\n")
+        fh.write("{} | {} | {}\n".format(timestamp_str, url, status_text))
+
+
+def build_update_url(cfg, addr, notes):
+    """
+    Build the fleet-tracker URL. Field order matches the spec exactly:
+    travellerName, password, coordinate, galaxyNumber, fleetName, fleetType,
+    status, notes.
+    """
+    params = [
+        ("travellerName", cfg.travellername or ""),
+        ("password", cfg.password or ""),
+        ("coordinate", galactic_coordinates(addr)),
+        ("galaxyNumber", str((addr["RealityIndex"] or 0) + 1)),
+        ("fleetName", cfg.fleetname),
+        ("fleetType", cfg.fleettype),
+        ("status", cfg.status),
+        ("notes", notes),
+    ]
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    return FLEET_UPDATE_URL_BASE + "?" + query
+
+
+def send_fleet_update(cfg, addr, notes):
+    """
+    Fire the fleet-tracker URL. Never raises - failures are logged only.
+    Every attempt (success or failure) is also recorded, with the exact URL
+    sent and the outcome, in FleetTrackerSendRequest.log.
+    """
+    url = build_update_url(cfg, addr, notes)
+    timestamp_str = datetime.now().strftime(cfg.timestamp_format)
+
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "{}/{}".format(APP_NAME, APP_VERSION)})
+        with urllib.request.urlopen(
+                request, timeout=cfg.url_timeout_seconds) as response:
+            status_text = "HTTP {}".format(response.status)
+            say("Fleet update sent (HTTP {}).".format(response.status))
+    except urllib.error.HTTPError as exc:
+        status_text = "HTTP {} (error response)".format(exc.code)
+        say("Fleet update server returned HTTP {}: {}"
+            .format(exc.code, exc.reason), "WARN")
+    except Exception as exc:
+        status_text = "No response received ({})".format(exc)
+        say("Could not send fleet update: {}".format(exc), "WARN")
+
+    try:
+        append_fleet_request_log(cfg, timestamp_str, url, status_text)
+    except Exception as exc:
+        say("Could not write to {}: {}".format(
+            FLEET_REQUEST_LOG_FILENAME, exc), "ERROR")
+
+
+# --------------------------------------------------------------------------
 # Main loop
 # --------------------------------------------------------------------------
 
@@ -605,6 +852,10 @@ def do_one_cycle(cfg, state):
         return
     say("Logged: " + line)
 
+    if cfg.update_url == "Y":
+        notes = extract_notes(save, cfg) or "Null"
+        send_fleet_update(cfg, addr, notes)
+
 
 def base_dir():
     if getattr(sys, "frozen", False):
@@ -624,6 +875,10 @@ def main(argv):
     say("Interval       : {} minute(s)".format(cfg.interval_minutes))
     say("Lock retry     : up to {:.0f}s with back-off"
         .format(cfg.lock_retry_seconds))
+    if cfg.update_url == "Y":
+        say("Fleet updates  : ON -> {}".format(FLEET_UPDATE_URL_BASE))
+    else:
+        say("Fleet updates  : OFF (set updateURL = Y in [fleet] to enable)")
     say("Press Ctrl+C to stop.")
 
     interval = cfg.interval_minutes * 60.0
