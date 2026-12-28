@@ -1,15 +1,18 @@
 # NMS Location Logger
 
-A small Windows console app that watches your No Man's Sky save folder, decodes
-the most recently modified save, and appends your galaxy and galactic
-coordinates to a log file every X minutes.
+A small Windows app that watches your No Man's Sky save folder, decodes the
+most recently modified save, and appends your galaxy and galactic coordinates
+to a log file every X minutes. A configuration window sets everything up, so
+there is no need to edit a config file by hand.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `nms_location_logger.py` | The application (pure standard library, no dependencies) |
-| `config.ini` | All user-configurable settings |
+| `nms_location_logger.py` | The application (standard library only; Pillow optional, see below) |
+| `AGTicon.png` | The logo shown in the configuration window (you supply it; keep it next to the app) |
+| `config.ini` | Your settings. Created by the configuration window on first run |
+| `config.example.ini` | A fully commented example, for anyone who prefers to edit by hand |
 | `build_exe.bat` | Builds `dist\NMSLocationLogger.exe` with PyInstaller |
 | `galaxies.txt` *(optional)* | Your own galaxy-name list, one per line, in order |
 
@@ -27,26 +30,74 @@ Or build a standalone exe (Python only needed on the build machine):
 build_exe.bat
 ```
 
-Then edit `dist\config.ini` and run `dist\NMSLocationLogger.exe`.
-A different config path can be passed as the first argument:
+Then run `dist\NMSLocationLogger.exe`. The first time, with no `config.ini`
+beside it, the configuration window opens (see below). A different config path
+can be passed as the first argument:
 
 ```
 NMSLocationLogger.exe "D:\configs\my_nms.ini"
 ```
 
-Press `Ctrl+C` to stop. To run it automatically, create a Task Scheduler task
-("At log on", action = the exe, "Start in" = the exe's folder).
+Press `Ctrl+C` in the console to stop. To run it automatically at log on,
+create a Task Scheduler task (action = the exe, "Start in" = the exe's folder)
+and add the `--nogui` argument so it starts logging straight away instead of
+waiting for someone to click SAVE AND RUN:
+
+```
+NMSLocationLogger.exe --nogui
+```
+
+## Configuration window
+
+The window opens every time the app starts (unless `--nogui` is used).
+
+**First run (no `config.ini` next to the app):** every field is editable. Fill
+it in and press SAVE AND RUN: the app writes `config.ini` and starts logging. ABORT
+exits without creating anything.
+
+**Later runs (a `config.ini` exists):** the fields show your saved values,
+locked. Press SAVE AND RUN to start logging with them unchanged, or EDIT to unlock the
+fields, change what you need, then SAVE AND RUN to write the changes and start logging.
+ABORT (or closing the window) exits without changing the file.
+
+| Field | Rules |
+|---|---|
+| NMS Save Directory * | Required. The folder holding your saves, e.g. `C:\Users\USER\AppData\Roaming\HelloGames\NMS\st_76561198081061341`. You are asked to confirm if the folder doesn't exist. |
+| Log File * | Required. Full path of the log file to append to, ending in a file name. |
+| Interval (minutes) * | Required. Whole numbers only, 1 or more. |
+| Traveller Name | Up to 42 characters. |
+| Password | Up to 42 characters. Hidden while typing; tick Show to reveal it. |
+| Fleet Name | Up to 42 characters. If left blank, the Traveller Name is saved here. |
+| Fleet Type | Pick from the list. Starts as Shuttle. |
+| Status | Pick from the list. Starts as Surveying system. |
+
+`updateurl` is saved as `Y` when both Traveller Name and Password are filled in,
+otherwise `N`. Settings the window doesn't ask about are written as
+`save_file_pattern = save*.hg`, `lock_retry_seconds = 15`,
+`initial_backoff_seconds = 0.5`, `max_backoff_seconds = 4.0`,
+`timestamp_format = %Y-%m-%d %H:%M:%S`, `log_only_on_change = true`,
+`write_header = true`, `save_summary_key = vxi` and `url_timeout_seconds = 20`.
+When you edit an existing file, any of these already in it keep their current
+value, and so does `search_subfolders`.
+
+The window is drawn from `AGTicon.png` (any size; it is scaled to fit your
+screen, up to 300 pixels). If the file isn't there the window opens without it.
+If Pillow (`pip install pillow`) is available the scaling is smoother; without
+it the app still works. If the window can't open at all (no display), the app
+says so and carries on using the existing `config.ini`, or built-in defaults if
+there isn't one.
 
 ## Configuration
 
-Everything lives in `config.ini`. `%APPDATA%` and `%USERPROFILE%` are expanded.
+The configuration window writes `config.ini` for you, but you can also edit it
+by hand (see `config.example.ini`). `%APPDATA%` and `%USERPROFILE%` are expanded.
 
 - `save_directory` – defaults to `%APPDATA%\HelloGames\NMS`. The real saves sit
   in a `st_<steamid>` subfolder, which is why `search_subfolders = true`.
 - `save_file_pattern` – `save*.hg`. Files beginning with `mf_` are always
   skipped; they are metadata companions, not saves.
 - `output_file` – log file to append to (created if missing).
-- `interval_minutes` – how often to check.
+- `interval_minutes` – how often to check, in whole minutes. Minimum 1; a lower value is raised to 1 with a warning.
 - `lock_retry_seconds` – how long to keep retrying while the file is locked.
 
 ## Sample output
@@ -126,15 +177,22 @@ as a warning and replaced with the default shown):
 | Field | Rule | If missing/invalid |
 |---|---|---|
 | `travellername` | up to 42 characters | `updateurl` is forced to `N` |
-| `password` | exactly 5 alphanumeric characters | `updateurl` is forced to `N` |
+| `password` | up to 42 characters | `updateurl` is forced to `N` |
 | `fleetname` | up to 42 characters | `"Null"` |
-| `fleettype` | one of `Explorer`, `Shuttle`, `Fighter`, `Hauler`, `Exotic`, `Living Ship`, `Solar`, `Sentinel`, `Freighter`, `Corvette` (case-insensitive) | `"Null"` |
-| `status` | up to 25 characters | `"Null"` |
+| `fleettype` | one of `Explorer`, `Shuttle`, `Fighter`, `Hauler`, `Exotic`, `Living Ship`, `Solar`, `Sentinel`, `Freighter`, `Corvette` (case-insensitive) | `"Shuttle"` |
+| `status` | up to 25 characters | `"Surveying system"` |
 | `updateurl` | `Y` or `N` (case-insensitive) | `N` |
 
 `notes` is not a config setting — it's read automatically from the save
 file's own save-summary text (see below) each time a location is logged, up
 to 50 characters, defaulting to `"Null"` if it can't be read.
+
+Every value is percent-encoded for use in a URL query, so special characters
+in a password or name (`! @ # $ % ^ & * ( )`, spaces, `+ = ? / \`, quotes,
+accented or other non-English letters) are sent safely and can't change the
+structure of the request. For example, the password `50%off&x=1#frag` goes out
+as `50%25off%26x%3D1%23frag`, and the server decodes it back to the original.
+Leading and trailing spaces in a field are removed before it is saved.
 
 The URL is sent with a 10-second timeout (configurable as
 `url_timeout_seconds` under `[advanced]`). If the send fails - no internet,

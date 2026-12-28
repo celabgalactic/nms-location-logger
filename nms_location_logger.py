@@ -11,7 +11,9 @@ No third-party dependencies required (pure standard library).
 
 import configparser
 import json
+import math
 import os
+import re
 import struct
 import sys
 import time
@@ -22,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "NMS Location Logger"
-APP_VERSION = "2.01"
+APP_VERSION = "3.02"
 
 # Allowed fleetType values (case-insensitive on input; this is the canonical
 # casing used when the value is sent on).
@@ -31,7 +33,16 @@ FLEET_TYPES = [
     "Living Ship", "Solar", "Sentinel", "Freighter", "Corvette",
 ]
 
+DEFAULT_FLEET_TYPE = "Shuttle"             # used when no fleetType is given
+DEFAULT_STATUS = "Surveying system"        # used when no status is given
+
 FLEET_UPDATE_URL_BASE = "https://fleet.nms-agt.com/"
+
+# Limits shared by the config loader and the configuration window.
+MIN_INTERVAL_MINUTES = 1     # shortest allowed check interval, whole minutes
+TEXT_FIELD_MAX = 42          # travellername, password, fleetname
+PASSWORD_MAX_LEN = TEXT_FIELD_MAX
+STATUS_MAX = 25
 
 # NMS save container: repeating 16-byte chunk header then LZ4-block payload.
 NMS_MAGIC = 0xFEEDA1E5
@@ -521,13 +532,13 @@ def _clip(value, max_len, field_name):
 
 
 def _validate_password(raw):
-    """Must be exactly 5 alphanumeric characters. Returns None if not."""
+    """Up to PASSWORD_MAX_LEN characters. Returns None if missing or too long."""
     if raw is None or raw == "":
         return None
-    if len(raw) == 5 and raw.isalnum():
+    if len(raw) <= PASSWORD_MAX_LEN:
         return raw
-    say("password in config.ini must be exactly 5 alphanumeric characters; "
-        "ignoring the value provided.", "WARN")
+    say("password in config.ini must be at most {} characters; ignoring the "
+        "value provided.".format(PASSWORD_MAX_LEN), "WARN")
     return None
 
 
@@ -574,14 +585,13 @@ class Config(object):
         self.output_file = Path(os.path.expandvars(
             p.get("output_file").strip()))
 
-        MIN_INTERVAL_MINUTES = 5.0
         requested_interval = s.getfloat("interval_minutes")
         if requested_interval < MIN_INTERVAL_MINUTES:
-            say("interval_minutes = {} is below the {:.0f}-minute minimum; "
-                "using {:.0f} minutes instead."
+            say("interval_minutes = {} is below the {}-minute minimum; "
+                "using {} minute(s) instead."
                 .format(requested_interval, MIN_INTERVAL_MINUTES,
                         MIN_INTERVAL_MINUTES), "WARN")
-            self.interval_minutes = MIN_INTERVAL_MINUTES
+            self.interval_minutes = float(MIN_INTERVAL_MINUTES)
         else:
             self.interval_minutes = requested_interval
         self.lock_retry_seconds = max(1.0, s.getfloat("lock_retry_seconds"))
@@ -605,10 +615,10 @@ class Config(object):
         self.fleetname = _clip(fleetname, 42, "fleetName") or "Null"
 
         self.fleettype = _validate_fleet_type(
-            fl.get("fleettype", "").strip()) or "Null"
+            fl.get("fleettype", "").strip()) or DEFAULT_FLEET_TYPE
 
         status = fl.get("status", "").strip() or None
-        self.status = _clip(status, 25, "status") or "Null"
+        self.status = _clip(status, STATUS_MAX, "status") or DEFAULT_STATUS
 
         credentials_ok = self.travellername is not None and self.password is not None
         requested_update = _validate_yn(fl.get("updateurl", "").strip())
@@ -774,7 +784,10 @@ def build_update_url(cfg, addr, notes):
         ("status", cfg.status),
         ("notes", notes),
     ]
-    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    # safe="" percent-encodes every reserved character (& = # ? / + % space
+    # and so on) so no value can alter the URL's structure; text is UTF-8.
+    query = urllib.parse.urlencode(
+        params, safe="", encoding="utf-8", quote_via=urllib.parse.quote)
     return FLEET_UPDATE_URL_BASE + "?" + query
 
 
@@ -807,6 +820,545 @@ def send_fleet_update(cfg, addr, notes):
     except Exception as exc:
         say("Could not write to {}: {}".format(
             FLEET_REQUEST_LOG_FILENAME, exc), "ERROR")
+
+
+# --------------------------------------------------------------------------
+# Configuration window
+# --------------------------------------------------------------------------
+
+GUI_ICON_FILENAME = "AGTicon.png"   # looked up in the application directory
+GUI_ICON_MAX_PX = 300               # largest the icon is drawn; bigger files are scaled down
+
+STATUS_CHOICES = [
+    "Surveying system", "Leading", "In Transit", "ADF Patrol Mission",
+    "Transit", "Exploring Region", "Special Mission", "Foundation Activity",
+    "Company Activity", "Event Attendance",
+]
+
+COLOR_BLACK = "#000000"
+COLOR_WHITE = "#FFFFFF"
+COLOR_CRIMSON = "#DC143C"
+COLOR_CRIMSON_DIM = "#5C0B1B"       # outline of fields while they are locked
+COLOR_LABEL = "#FFB451"
+COLOR_BUTTON = "#E25530"
+COLOR_BUTTON_HOVER = "#F06A44"
+COLOR_BUTTON_OFF_TEXT = "#8F3A20"
+COLOR_ERROR = "#FF6B6B"
+
+# Settings the window doesn't ask about. A new config file gets these values;
+# when an existing file is edited, whatever it already holds is kept instead.
+GUI_FIXED_SETTINGS = {
+    ("paths", "save_file_pattern"): "save*.hg",
+    ("schedule", "lock_retry_seconds"): "15",
+    ("schedule", "initial_backoff_seconds"): "0.5",
+    ("schedule", "max_backoff_seconds"): "4.0",
+    ("output", "timestamp_format"): "%Y-%m-%d %H:%M:%S",
+    ("output", "log_only_on_change"): "true",
+    ("output", "write_header"): "true",
+    ("advanced", "save_summary_key"): "vxi",
+    ("advanced", "url_timeout_seconds"): "20",
+}
+
+GUI_EMPTY_VALUES = {
+    "save_directory": "", "output_file": "", "interval": "5",
+    "travellername": "", "password": "", "fleetname": "",
+    "fleettype": DEFAULT_FLEET_TYPE, "status": DEFAULT_STATUS,
+}
+
+
+def _strip_quotes(text):
+    """Drop whitespace and one pair of surrounding quotes ("Copy as path")."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return text
+
+
+def read_existing_config_values(path):
+    """
+    Field values for the window from an existing config file, or None when
+    there is no usable file (missing, unreadable, or empty).
+    """
+    path = Path(path)
+    if not path.is_file():
+        return None
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(path, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError) as exc:
+        say("Could not read {}: {} - showing an empty form.".format(path, exc),
+            "WARN")
+        return None
+    if not parser.sections():
+        return None
+
+    def get(section, key, default=""):
+        return parser.get(section, key, fallback=default).strip()
+
+    interval = get("schedule", "interval_minutes", "5")
+    try:
+        number = float(interval)
+        if number == int(number):
+            interval = str(int(number))
+    except (ValueError, OverflowError):
+        pass
+
+    fleettype = get("fleet", "fleettype")
+    for canonical in FLEET_TYPES:
+        if fleettype.lower() == canonical.lower():
+            fleettype = canonical
+            break
+    else:
+        fleettype = DEFAULT_FLEET_TYPE
+
+    return {
+        "save_directory": get("paths", "save_directory"),
+        "output_file": get("paths", "output_file"),
+        "interval": interval,
+        "travellername": get("fleet", "travellername"),
+        "password": get("fleet", "password"),
+        "fleetname": get("fleet", "fleetname"),
+        "fleettype": fleettype,
+        "status": get("fleet", "status") or DEFAULT_STATUS,
+    }
+
+
+def validate_gui_values(raw):
+    """
+    Check the window's field values. Returns (clean_values, None) on success
+    or (None, message) describing what to fix.
+    """
+    save_dir = _strip_quotes(raw.get("save_directory", ""))
+    if not save_dir:
+        return None, ("NMS Save Directory is required. Enter the folder that "
+                      "holds your save files.")
+
+    output_file = _strip_quotes(raw.get("output_file", ""))
+    if not output_file:
+        return None, ("Log File is required. Enter the full path of the file "
+                      "to append to.")
+    if output_file[-1] in ("\\", "/"):
+        return None, ("Log File must end with a file name, for example "
+                      "NMSLocationLog.txt, not a folder.")
+
+    interval_text = raw.get("interval", "").strip()
+    if not re.fullmatch(r"[0-9]+", interval_text):
+        return None, ("Interval must be a whole number of minutes, "
+                      "{} or more.".format(MIN_INTERVAL_MINUTES))
+    interval = int(interval_text)
+    if interval < MIN_INTERVAL_MINUTES:
+        return None, ("Interval must be at least {} minute(s)."
+                      .format(MIN_INTERVAL_MINUTES))
+
+    traveller = raw.get("travellername", "").strip()
+    password = raw.get("password", "").strip()
+    fleetname = raw.get("fleetname", "").strip()
+    for label, value, limit in (
+            ("Traveller Name", traveller, TEXT_FIELD_MAX),
+            ("Password", password, TEXT_FIELD_MAX),
+            ("Fleet Name", fleetname, TEXT_FIELD_MAX)):
+        if len(value) > limit:
+            return None, "{} can be at most {} characters.".format(label, limit)
+
+    fleettype = raw.get("fleettype", "").strip() or DEFAULT_FLEET_TYPE
+    if fleettype not in FLEET_TYPES:
+        return None, "Choose a Fleet Type from the list."
+
+    status = raw.get("status", "").strip() or DEFAULT_STATUS
+    if len(status) > STATUS_MAX:
+        return None, "Status can be at most {} characters.".format(STATUS_MAX)
+
+    if not fleetname:
+        fleetname = traveller   # blank Fleet Name falls back to Traveller Name
+
+    return {
+        "save_directory": save_dir,
+        "output_file": output_file,
+        "interval": interval,
+        "travellername": traveller,
+        "password": password,
+        "fleetname": fleetname,
+        "fleettype": fleettype,
+        "status": status,
+        "updateurl": "Y" if traveller and password else "N",
+    }, None
+
+
+def write_config_file(path, v):
+    """
+    Write the config file from validated window values (see
+    validate_gui_values). Settings the window doesn't manage keep the value
+    already in the file, or the built-in default for a new file. The write is
+    atomic, so an interrupted save can't leave a half-written config.
+    """
+    path = Path(path)
+    existing = configparser.ConfigParser(interpolation=None)
+    if path.is_file():
+        try:
+            existing.read(path, encoding="utf-8")
+        except (configparser.Error, UnicodeDecodeError):
+            pass
+
+    def fixed(section, key):
+        default = GUI_FIXED_SETTINGS[(section, key)]
+        return existing.get(section, key, fallback=default).strip() or default
+
+    lines = [
+        "; NMS Location Logger configuration.",
+        "; Written by the AGT Location Logger window; safe to edit by hand too.",
+        "",
+        "[paths]",
+        "save_directory = {}".format(v["save_directory"]),
+        "save_file_pattern = {}".format(fixed("paths", "save_file_pattern")),
+        "output_file = {}".format(v["output_file"]),
+    ]
+    if existing.has_option("paths", "search_subfolders"):
+        lines.append("search_subfolders = {}".format(
+            existing.get("paths", "search_subfolders").strip()))
+    lines += [
+        "",
+        "[schedule]",
+        "interval_minutes = {}".format(v["interval"]),
+        "lock_retry_seconds = {}".format(fixed("schedule", "lock_retry_seconds")),
+        "initial_backoff_seconds = {}".format(
+            fixed("schedule", "initial_backoff_seconds")),
+        "max_backoff_seconds = {}".format(
+            fixed("schedule", "max_backoff_seconds")),
+        "",
+        "[output]",
+        "timestamp_format = {}".format(fixed("output", "timestamp_format")),
+        "log_only_on_change = {}".format(fixed("output", "log_only_on_change")),
+        "write_header = {}".format(fixed("output", "write_header")),
+        "",
+        "[fleet]",
+        "travellername = {}".format(v["travellername"]),
+        "password = {}".format(v["password"]),
+        "fleetname = {}".format(v["fleetname"]),
+        "fleettype = {}".format(v["fleettype"]),
+        "status = {}".format(v["status"]),
+        "updateurl = {}".format(v["updateurl"]),
+        "",
+        "[advanced]",
+        "save_summary_key = {}".format(fixed("advanced", "save_summary_key")),
+        "url_timeout_seconds = {}".format(
+            fixed("advanced", "url_timeout_seconds")),
+    ]
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(path.name + ".tmp")
+    with open(temp_path, "w", encoding="utf-8", newline="\r\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.replace(temp_path, path)
+
+
+def _enable_dpi_awareness():
+    """Keep the window sharp on scaled Windows displays."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _load_icon(tk, path, max_px):
+    """
+    Load the icon scaled to fit max_px. Uses Pillow for smooth scaling when it
+    is installed; otherwise falls back to Tk's whole-number subsampling.
+    Returns None if the file is missing or unreadable.
+    """
+    if not Path(path).is_file():
+        return None
+    try:
+        try:
+            from PIL import Image, ImageTk
+            image = Image.open(path).convert("RGBA")
+            scale = min(1.0, max_px / float(max(image.size)))
+            if scale < 1.0:
+                resample = getattr(Image, "Resampling", Image).LANCZOS
+                image = image.resize(
+                    (max(1, round(image.width * scale)),
+                     max(1, round(image.height * scale))), resample)
+            return ImageTk.PhotoImage(image)
+        except ImportError:
+            pass
+        photo = tk.PhotoImage(file=str(path))
+        factor = max(1, math.ceil(max(photo.width(), photo.height()) / max_px))
+        return photo.subsample(factor) if factor > 1 else photo
+    except Exception as exc:
+        say("Could not load {}: {}".format(path, exc), "WARN")
+        return None
+
+
+def run_config_gui(config_path):
+    """
+    Show the configuration window. Returns "run" (continue and start logging)
+    or "abort" (exit without touching the config file).
+
+    With no existing config file every field is editable. With one, the fields
+    are pre-filled and locked until EDIT is pressed. SAVE writes the file only
+    if EDIT was used; either way it closes the window and starts logging.
+    """
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    config_path = Path(config_path)
+    existing = read_existing_config_values(config_path)
+    locked_at_start = existing is not None
+    values = dict(GUI_EMPTY_VALUES)
+    if existing:
+        values.update(existing)
+
+    _enable_dpi_awareness()
+    root = tk.Tk()
+    root.title("AGT Location Logger")
+    root.configure(bg=COLOR_BLACK)
+    root.resizable(False, False)
+
+    body_font = ("Segoe UI", 10)
+    hint_font = ("Segoe UI", 8, "italic")
+    title_font = ("Segoe UI", 22, "bold")
+    button_font = ("Segoe UI", 10, "bold")
+
+    # Colours for the dropdown popup (a plain Tk listbox) and the combobox.
+    root.option_add("*TCombobox*Listbox.background", COLOR_BLACK)
+    root.option_add("*TCombobox*Listbox.foreground", COLOR_WHITE)
+    root.option_add("*TCombobox*Listbox.selectBackground", COLOR_BUTTON)
+    root.option_add("*TCombobox*Listbox.selectForeground", COLOR_WHITE)
+    root.option_add("*TCombobox*Listbox.font", body_font)
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(
+        "AGT.TCombobox", fieldbackground=COLOR_BLACK, background=COLOR_BLACK,
+        foreground=COLOR_WHITE, arrowcolor=COLOR_WHITE,
+        bordercolor=COLOR_CRIMSON, lightcolor=COLOR_BLACK,
+        darkcolor=COLOR_BLACK, selectbackground=COLOR_BLACK,
+        selectforeground=COLOR_WHITE, insertcolor=COLOR_WHITE, padding=3)
+    style.map(
+        "AGT.TCombobox",
+        fieldbackground=[("readonly", COLOR_BLACK), ("disabled", COLOR_BLACK)],
+        background=[("active", COLOR_BLACK), ("disabled", COLOR_BLACK)],
+        foreground=[("readonly", COLOR_WHITE), ("disabled", COLOR_WHITE)],
+        selectbackground=[("readonly", COLOR_BLACK)],
+        selectforeground=[("readonly", COLOR_WHITE)],
+        arrowcolor=[("disabled", COLOR_CRIMSON_DIM)],
+        bordercolor=[("disabled", COLOR_CRIMSON_DIM)],
+        lightcolor=[("disabled", COLOR_BLACK)],
+        darkcolor=[("disabled", COLOR_BLACK)])
+
+    outer = tk.Frame(root, bg=COLOR_BLACK, highlightthickness=3,
+                     highlightbackground=COLOR_CRIMSON,
+                     highlightcolor=COLOR_CRIMSON)
+    outer.pack(fill="both", expand=True)
+    content = tk.Frame(outer, bg=COLOR_BLACK)
+    content.pack(padx=30, pady=(14, 16))
+    tk.Label(outer, text="Version {}".format(APP_VERSION), bg=COLOR_BLACK,
+             fg=COLOR_LABEL, font=body_font).place(
+        relx=1.0, x=-14, y=10, anchor="ne")
+
+    icon_label = tk.Label(content, bg=COLOR_BLACK, bd=0)
+    icon_label.pack()
+    tk.Label(content, text="AGT Location Logger", fg=COLOR_CRIMSON,
+             bg=COLOR_BLACK, font=title_font).pack(pady=(4, 8))
+
+    form = tk.Frame(content, bg=COLOR_BLACK)
+    form.pack()
+    form.columnconfigure(1, weight=1)
+
+    variables = {}
+    entries = []
+    combos = []
+    next_row = [0]
+
+    def limit(var, max_len=None, digits_only=False):
+        """Cap length / strip non-digits as the user types or pastes."""
+        def clean(*_):
+            text = var.get()
+            fixed_text = re.sub(r"[^0-9]", "", text) if digits_only else text
+            if max_len is not None:
+                fixed_text = fixed_text[:max_len]
+            if fixed_text != text:
+                var.set(fixed_text)
+        var.trace_add("write", clean)
+
+    def label(text):
+        tk.Label(form, text=text, bg=COLOR_BLACK, fg=COLOR_LABEL,
+                 font=body_font, anchor="w").grid(
+            row=next_row[0], column=0, sticky="w", padx=(0, 16), pady=(7, 0))
+
+    def hint(text):
+        tk.Label(form, text=text, bg=COLOR_BLACK, fg=COLOR_LABEL,
+                 font=hint_font, anchor="w").grid(
+            row=next_row[0], column=1, sticky="w")
+        next_row[0] += 1
+
+    def entry(parent, key, show=""):
+        var = tk.StringVar(value=values[key])
+        variables[key] = var
+        widget = tk.Entry(
+            parent, textvariable=var, width=64, show=show, font=body_font,
+            bg=COLOR_BLACK, fg=COLOR_WHITE, insertbackground=COLOR_WHITE,
+            disabledbackground=COLOR_BLACK, disabledforeground=COLOR_WHITE,
+            relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=COLOR_CRIMSON, highlightcolor=COLOR_CRIMSON)
+        entries.append(widget)
+        return var, widget
+
+    def text_row(text, key, max_len=None, digits_only=False):
+        label(text)
+        var, widget = entry(form, key)
+        widget.grid(row=next_row[0], column=1, sticky="ew", pady=(7, 0),
+                    ipady=3)
+        limit(var, max_len, digits_only)
+        next_row[0] += 1
+        return widget
+
+    def combo_row(text, key, choices):
+        label(text)
+        var = tk.StringVar(value=values[key])
+        variables[key] = var
+        widget = ttk.Combobox(form, textvariable=var, values=choices,
+                              state="readonly", style="AGT.TCombobox",
+                              font=body_font, height=len(choices))
+        widget.grid(row=next_row[0], column=1, sticky="ew", pady=(7, 0))
+        combos.append(widget)
+        next_row[0] += 1
+
+    first_entry = text_row("NMS Save Directory *", "save_directory")
+    hint("Example: C:\\Users\\USER\\AppData\\Roaming\\HelloGames\\NMS\\"
+         "st_76561198081061341")
+    text_row("Log File *", "output_file")
+    hint("Example: C:\\Users\\USER\\Downloads\\NMSTracker2.0\\Output\\"
+         "NMSLocationLog.txt")
+    text_row("Interval (minutes) *", "interval", max_len=4, digits_only=True)
+    hint("Whole minutes, {} or more.".format(MIN_INTERVAL_MINUTES))
+    text_row("Traveller Name", "travellername", TEXT_FIELD_MAX)
+
+    label("Password")
+    password_frame = tk.Frame(form, bg=COLOR_BLACK)
+    password_frame.grid(row=next_row[0], column=1, sticky="ew", pady=(7, 0))
+    password_var, password_entry = entry(password_frame, "password", show="*")
+    password_entry.pack(side="left", fill="x", expand=True, ipady=3)
+    limit(password_var, TEXT_FIELD_MAX)
+    show_password = tk.IntVar(value=0)
+    tk.Checkbutton(
+        password_frame, text="Show", variable=show_password, bd=0,
+        command=lambda: password_entry.configure(
+            show="" if show_password.get() else "*"),
+        bg=COLOR_BLACK, fg=COLOR_LABEL, activebackground=COLOR_BLACK,
+        activeforeground=COLOR_LABEL, selectcolor=COLOR_BLACK,
+        highlightthickness=0, font=body_font).pack(side="left", padx=(10, 0))
+    next_row[0] += 1
+
+    text_row("Fleet Name", "fleetname", TEXT_FIELD_MAX)
+    hint("Leave blank to use the Traveller Name.")
+    combo_row("Fleet Type", "fleettype", FLEET_TYPES)
+    combo_row("Status", "status", STATUS_CHOICES)
+
+    tk.Label(content, text="* required", bg=COLOR_BLACK, fg=COLOR_LABEL,
+             font=hint_font).pack(anchor="w", pady=(6, 0))
+
+    message = tk.StringVar(value="")
+    tk.Label(content, textvariable=message, bg=COLOR_BLACK, fg=COLOR_ERROR,
+             font=body_font, height=1, wraplength=760,
+             justify="center").pack(pady=(2, 0))
+
+    state = {"editing": not locked_at_start, "action": "abort"}
+
+    def set_editable(editing):
+        outline = COLOR_CRIMSON if editing else COLOR_CRIMSON_DIM
+        for widget in entries:
+            widget.configure(state="normal" if editing else "disabled",
+                             highlightbackground=outline,
+                             highlightcolor=outline)
+        for widget in combos:
+            widget.configure(state="readonly" if editing else "disabled")
+        edit_button.configure(state="disabled" if editing else "normal")
+        state["editing"] = editing
+
+    def on_edit():
+        message.set("")
+        set_editable(True)
+        first_entry.focus_set()
+
+    def on_abort():
+        state["action"] = "abort"
+        root.destroy()
+
+    def on_save():
+        if not state["editing"]:
+            state["action"] = "run"        # nothing changed: keep the file as is
+            root.destroy()
+            return
+        clean, problem = validate_gui_values(
+            {key: var.get() for key, var in variables.items()})
+        if problem:
+            message.set(problem)
+            return
+        folder = os.path.expandvars(clean["save_directory"])
+        if not os.path.isdir(folder):
+            keep_going = messagebox.askyesno(
+                "Folder not found",
+                "The NMS save directory was not found:\n\n{}\n\n"
+                "Save anyway?".format(clean["save_directory"]),
+                icon="warning", parent=root)
+            if not keep_going:
+                return
+        try:
+            write_config_file(config_path, clean)
+        except OSError as exc:
+            message.set("Could not save {}: {}".format(config_path.name, exc))
+            return
+        state["action"] = "run"
+        root.destroy()
+
+    def make_button(text, command):
+        button = tk.Button(
+            button_row, text=text, command=command, width=15, bd=0,
+            relief="flat", bg=COLOR_BUTTON, fg=COLOR_WHITE,
+            activebackground=COLOR_BUTTON_HOVER, activeforeground=COLOR_WHITE,
+            disabledforeground=COLOR_BUTTON_OFF_TEXT, font=button_font,
+            pady=6, cursor="hand2")
+        button.pack(side="left", padx=8)
+        return button
+
+    button_row = tk.Frame(content, bg=COLOR_BLACK)
+    button_row.pack(pady=(6, 0))
+    edit_button = make_button("EDIT", on_edit)
+    make_button("SAVE AND RUN", on_save)
+    make_button("ABORT", on_abort)
+    if not locked_at_start:
+        edit_button.pack_forget()      # nothing is locked, so no EDIT needed
+
+    root.protocol("WM_DELETE_WINDOW", on_abort)
+    set_editable(state["editing"])
+    if state["editing"]:
+        first_entry.focus_set()
+
+    # Size the icon to whatever vertical room the form leaves on this screen.
+    root.update_idletasks()
+    room = root.winfo_screenheight() - root.winfo_reqheight() - 110
+    photo = _load_icon(tk, base_dir() / GUI_ICON_FILENAME,
+                       max(80, min(GUI_ICON_MAX_PX, room)))
+    if photo is not None:
+        icon_label.configure(image=photo)
+        icon_label.image = photo        # keep a reference or Tk drops it
+    else:
+        icon_label.pack_forget()
+
+    # Centre the window on the screen.
+    root.update_idletasks()
+    width, height = root.winfo_reqwidth(), root.winfo_reqheight()
+    left = max(0, (root.winfo_screenwidth() - width) // 2)
+    top = max(0, (root.winfo_screenheight() - height) // 2)
+    root.geometry("+{}+{}".format(left, top))   # position only: size follows content
+
+    root.mainloop()
+    return state["action"]
 
 
 # --------------------------------------------------------------------------
@@ -864,9 +1416,25 @@ def base_dir():
 
 
 def main(argv):
-    config_path = Path(argv[1]) if len(argv) > 1 else base_dir() / "config.ini"
+    args = argv[1:]
+    use_gui = "--nogui" not in args
+    args = [a for a in args if a != "--nogui"]
+    config_path = Path(args[0]) if args else base_dir() / "config.ini"
 
     say("{} v{} starting.".format(APP_NAME, APP_VERSION))
+
+    if use_gui:
+        try:
+            action = run_config_gui(config_path)
+        except Exception as exc:       # tkinter missing, or no display
+            say("Configuration window unavailable ({}); continuing without "
+                "it.".format(exc), "WARN")
+            action = "run"
+        if action != "run":
+            say("Aborted from the configuration window. Nothing was saved; "
+                "exiting.")
+            return 0
+
     cfg = Config(config_path)
     cfg.galaxies = load_galaxy_list(base_dir())
 
