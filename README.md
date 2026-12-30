@@ -65,14 +65,12 @@ ABORT (or closing the window) exits without changing the file.
 | NMS Save Directory * | Required. The folder holding your saves, e.g. `C:\Users\USER\AppData\Roaming\HelloGames\NMS\st_76561198081061341`. You are asked to confirm if the folder doesn't exist. |
 | Log File * | Required. Full path of the log file to append to, ending in a file name. |
 | Interval (minutes) * | Required. Whole numbers only, 1 or more. |
-| Traveller Name | Up to 42 characters. |
-| Password | Up to 42 characters. Hidden while typing; tick Show to reveal it. |
-| Fleet Name | Up to 42 characters. If left blank, the Traveller Name is saved here. |
+| PC App Key * | Required. Exactly 16 letters and numbers (nothing else is accepted as you type). SAVE AND RUN stays disabled until the key is valid. |
+| Fleet Name | Optional, up to 42 characters. Sent as `Null` if left blank. |
 | Fleet Type | Pick from the list. Starts as Shuttle. |
 | Status | Pick from the list. Starts as Surveying system. |
 
-`updateurl` is saved as `Y` when both Traveller Name and Password are filled in,
-otherwise `N`. Settings the window doesn't ask about are written as
+`updateurl` is always saved as `Y`, because the PC App Key is required. Settings the window doesn't ask about are written as
 `save_file_pattern = save*.hg`, `lock_retry_seconds = 15`,
 `initial_backoff_seconds = 0.5`, `max_backoff_seconds = 4.0`,
 `timestamp_format = %Y-%m-%d %H:%M:%S`, `log_only_on_change = true`,
@@ -164,20 +162,33 @@ constants are at the top of `nms_location_logger.py`.
 
 ## Fleet tracker (optional)
 
-Set `updateurl = Y` in the `[fleet]` section of `config.ini` and every time a
-location is logged, the app also sends it to a fleet-tracking URL:
+With `updateurl = Y` in the `[fleet]` section of `config.ini` (the window sets
+this for you), the app sends your location to a fleet-tracking URL:
 
 ```
-https://fleet.nms-agt.com/?travellerName=...&password=...&coordinate=...&galaxyNumber=...&fleetName=...&fleetType=...&status=...&notes=...
+https://fleet.nms-agt.com/?pcAppKey=A1b2C3d4E5f6G7h8&coordinate=...&galaxyNumber=...&fleetName=...&fleetType=...&status=...&notes=...
 ```
+
+**The URL is only sent when your galaxy or galactic coordinate has changed**
+since the last one the server received. Moving to a different planet in the
+same system, a change in the notes text, or simply another check at the same
+spot does not send anything. This is independent of `log_only_on_change`,
+which only controls the log file. The first check after the app starts always
+sends, since there is nothing yet to compare with. If the server gives no
+response at all (PC offline, timeout), that location is tried again at the next
+check; any reply from the server, even an error status, counts as delivered and
+is not repeated.
+
+`travellername` and `password` are no longer used. If an older `config.ini`
+still contains them they are ignored, and the window removes them when you
+save.
 
 Field rules, enforced when the config is loaded (invalid values are logged
 as a warning and replaced with the default shown):
 
 | Field | Rule | If missing/invalid |
 |---|---|---|
-| `travellername` | up to 42 characters | `updateurl` is forced to `N` |
-| `password` | up to 42 characters | `updateurl` is forced to `N` |
+| `pcappkey` | exactly 16 letters and numbers | `updateurl` is forced to `N` |
 | `fleetname` | up to 42 characters | `"Null"` |
 | `fleettype` | one of `Explorer`, `Shuttle`, `Fighter`, `Hauler`, `Exotic`, `Living Ship`, `Solar`, `Sentinel`, `Freighter`, `Corvette` (case-insensitive) | `"Shuttle"` |
 | `status` | up to 25 characters | `"Surveying system"` |
@@ -188,11 +199,12 @@ file's own save-summary text (see below) each time a location is logged, up
 to 50 characters, defaulting to `"Null"` if it can't be read.
 
 Every value is percent-encoded for use in a URL query, so special characters
-in a password or name (`! @ # $ % ^ & * ( )`, spaces, `+ = ? / \`, quotes,
+in a fleet name (`! @ # $ % ^ & * ( )`, spaces, `+ = ? /`, backslashes, quotes,
 accented or other non-English letters) are sent safely and can't change the
-structure of the request. For example, the password `50%off&x=1#frag` goes out
-as `50%25off%26x%3D1%23frag`, and the server decodes it back to the original.
-Leading and trailing spaces in a field are removed before it is saved.
+structure of the request. For example, a fleet name of `50%off&x=1#frag` goes
+out as `50%25off%26x%3D1%23frag`, and the server decodes it back to the
+original. Leading and trailing spaces in a field are removed before it is
+saved.
 
 The URL is sent with a 10-second timeout (configurable as
 `url_timeout_seconds` under `[advanced]`). If the send fails - no internet,
@@ -206,9 +218,9 @@ Every send attempt - success or failure - is also recorded in
 line has the timestamp, the exact URL that was sent, and the outcome:
 
 ```
-2026-09-24 15:57:20 | https://fleet.nms-agt.com/?travellerName=... | HTTP 200
-2026-09-24 15:58:20 | https://fleet.nms-agt.com/?travellerName=... | HTTP 500 (error response)
-2026-09-24 15:59:20 | https://fleet.nms-agt.com/?travellerName=... | No response received (<urlopen error ...>)
+2026-09-24 15:57:20 | https://fleet.nms-agt.com/?pcAppKey=... | HTTP 200
+2026-09-24 15:58:20 | https://fleet.nms-agt.com/?pcAppKey=... | HTTP 500 (error response)
+2026-09-24 15:59:20 | https://fleet.nms-agt.com/?pcAppKey=... | No response received (<urlopen error ...>)
 ```
 
 "HTTP 200" etc. is the status code the server actually returned. "No

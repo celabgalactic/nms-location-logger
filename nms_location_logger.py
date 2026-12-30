@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "NMS Location Logger"
-APP_VERSION = "3.02"
+APP_VERSION = "3.03"
 
 # Allowed fleetType values (case-insensitive on input; this is the canonical
 # casing used when the value is sent on).
@@ -40,9 +40,15 @@ FLEET_UPDATE_URL_BASE = "https://fleet.nms-agt.com/"
 
 # Limits shared by the config loader and the configuration window.
 MIN_INTERVAL_MINUTES = 1     # shortest allowed check interval, whole minutes
-TEXT_FIELD_MAX = 42          # travellername, password, fleetname
-PASSWORD_MAX_LEN = TEXT_FIELD_MAX
+TEXT_FIELD_MAX = 42          # fleetname
 STATUS_MAX = 25
+PC_APP_KEY_LENGTH = 16       # pcappkey: exactly this many letters/digits
+_PC_APP_KEY_RE = re.compile(r"[A-Za-z0-9]{%d}" % PC_APP_KEY_LENGTH)
+
+
+def is_valid_pc_app_key(text):
+    """True only for exactly 16 ASCII letters/digits, nothing else."""
+    return _PC_APP_KEY_RE.fullmatch(text or "") is not None
 
 # NMS save container: repeating 16-byte chunk header then LZ4-block payload.
 NMS_MAGIC = 0xFEEDA1E5
@@ -504,8 +510,7 @@ DEFAULT_CONFIG = {
         "write_header": "true",
     },
     "fleet": {
-        "travellername": "",
-        "password": "",
+        "pcappkey": "",
         "fleetname": "",
         "fleettype": "",
         "status": "",
@@ -531,14 +536,14 @@ def _clip(value, max_len, field_name):
     return value
 
 
-def _validate_password(raw):
-    """Up to PASSWORD_MAX_LEN characters. Returns None if missing or too long."""
-    if raw is None or raw == "":
+def _validate_pc_app_key(raw):
+    """Exactly 16 letters/digits. Returns None if missing or invalid."""
+    if not raw:
         return None
-    if len(raw) <= PASSWORD_MAX_LEN:
+    if is_valid_pc_app_key(raw):
         return raw
-    say("password in config.ini must be at most {} characters; ignoring the "
-        "value provided.".format(PASSWORD_MAX_LEN), "WARN")
+    say("pcappkey in config.ini must be exactly {} letters and numbers; "
+        "ignoring the value provided.".format(PC_APP_KEY_LENGTH), "WARN")
     return None
 
 
@@ -606,10 +611,9 @@ class Config(object):
         fl = parser["fleet"]
         adv = parser["advanced"]
 
-        travellername = fl.get("travellername", "").strip() or None
-        self.travellername = _clip(travellername, 42, "travellername")
-
-        self.password = _validate_password(fl.get("password", "").strip())
+        # travellername / password are no longer used; if an old config.ini
+        # still has them they are simply ignored.
+        self.pcappkey = _validate_pc_app_key(fl.get("pcappkey", "").strip())
 
         fleetname = fl.get("fleetname", "").strip() or None
         self.fleetname = _clip(fleetname, 42, "fleetName") or "Null"
@@ -620,11 +624,10 @@ class Config(object):
         status = fl.get("status", "").strip() or None
         self.status = _clip(status, STATUS_MAX, "status") or DEFAULT_STATUS
 
-        credentials_ok = self.travellername is not None and self.password is not None
         requested_update = _validate_yn(fl.get("updateurl", "").strip())
-        if requested_update == "Y" and not credentials_ok:
-            say("updateURL was Y but travellername and/or password is "
-                "missing/invalid; forcing updateURL to N.", "WARN")
+        if requested_update == "Y" and self.pcappkey is None:
+            say("updateURL was Y but pcappkey is missing or invalid; "
+                "forcing updateURL to N.", "WARN")
             self.update_url = "N"
         else:
             self.update_url = requested_update
@@ -770,13 +773,11 @@ def append_fleet_request_log(cfg, timestamp_str, url, status_text):
 
 def build_update_url(cfg, addr, notes):
     """
-    Build the fleet-tracker URL. Field order matches the spec exactly:
-    travellerName, password, coordinate, galaxyNumber, fleetName, fleetType,
-    status, notes.
+    Build the fleet-tracker URL. Parameter order: pcAppKey, coordinate,
+    galaxyNumber, fleetName, fleetType, status, notes.
     """
     params = [
-        ("travellerName", cfg.travellername or ""),
-        ("password", cfg.password or ""),
+        ("pcAppKey", cfg.pcappkey or ""),
         ("coordinate", galactic_coordinates(addr)),
         ("galaxyNumber", str((addr["RealityIndex"] or 0) + 1)),
         ("fleetName", cfg.fleetname),
@@ -796,9 +797,13 @@ def send_fleet_update(cfg, addr, notes):
     Fire the fleet-tracker URL. Never raises - failures are logged only.
     Every attempt (success or failure) is also recorded, with the exact URL
     sent and the outcome, in FleetTrackerSendRequest.log.
+
+    Returns True if the server answered at all (any HTTP status, including an
+    error status) and False if no response was received.
     """
     url = build_update_url(cfg, addr, notes)
     timestamp_str = datetime.now().strftime(cfg.timestamp_format)
+    responded = True
 
     try:
         request = urllib.request.Request(
@@ -812,6 +817,7 @@ def send_fleet_update(cfg, addr, notes):
         say("Fleet update server returned HTTP {}: {}"
             .format(exc.code, exc.reason), "WARN")
     except Exception as exc:
+        responded = False
         status_text = "No response received ({})".format(exc)
         say("Could not send fleet update: {}".format(exc), "WARN")
 
@@ -820,6 +826,7 @@ def send_fleet_update(cfg, addr, notes):
     except Exception as exc:
         say("Could not write to {}: {}".format(
             FLEET_REQUEST_LOG_FILENAME, exc), "ERROR")
+    return responded
 
 
 # --------------------------------------------------------------------------
@@ -861,7 +868,7 @@ GUI_FIXED_SETTINGS = {
 
 GUI_EMPTY_VALUES = {
     "save_directory": "", "output_file": "", "interval": "5",
-    "travellername": "", "password": "", "fleetname": "",
+    "pcappkey": "", "fleetname": "",
     "fleettype": DEFAULT_FLEET_TYPE, "status": DEFAULT_STATUS,
 }
 
@@ -915,8 +922,7 @@ def read_existing_config_values(path):
         "save_directory": get("paths", "save_directory"),
         "output_file": get("paths", "output_file"),
         "interval": interval,
-        "travellername": get("fleet", "travellername"),
-        "password": get("fleet", "password"),
+        "pcappkey": get("fleet", "pcappkey"),
         "fleetname": get("fleet", "fleetname"),
         "fleettype": fleettype,
         "status": get("fleet", "status") or DEFAULT_STATUS,
@@ -950,15 +956,15 @@ def validate_gui_values(raw):
         return None, ("Interval must be at least {} minute(s)."
                       .format(MIN_INTERVAL_MINUTES))
 
-    traveller = raw.get("travellername", "").strip()
-    password = raw.get("password", "").strip()
+    pc_app_key = raw.get("pcappkey", "").strip()
+    if not is_valid_pc_app_key(pc_app_key):
+        return None, ("PC App Key is required and must be exactly {} letters "
+                      "and numbers.".format(PC_APP_KEY_LENGTH))
+
     fleetname = raw.get("fleetname", "").strip()
-    for label, value, limit in (
-            ("Traveller Name", traveller, TEXT_FIELD_MAX),
-            ("Password", password, TEXT_FIELD_MAX),
-            ("Fleet Name", fleetname, TEXT_FIELD_MAX)):
-        if len(value) > limit:
-            return None, "{} can be at most {} characters.".format(label, limit)
+    if len(fleetname) > TEXT_FIELD_MAX:
+        return None, "Fleet Name can be at most {} characters.".format(
+            TEXT_FIELD_MAX)
 
     fleettype = raw.get("fleettype", "").strip() or DEFAULT_FLEET_TYPE
     if fleettype not in FLEET_TYPES:
@@ -968,19 +974,15 @@ def validate_gui_values(raw):
     if len(status) > STATUS_MAX:
         return None, "Status can be at most {} characters.".format(STATUS_MAX)
 
-    if not fleetname:
-        fleetname = traveller   # blank Fleet Name falls back to Traveller Name
-
     return {
         "save_directory": save_dir,
         "output_file": output_file,
         "interval": interval,
-        "travellername": traveller,
-        "password": password,
+        "pcappkey": pc_app_key,
         "fleetname": fleetname,
         "fleettype": fleettype,
         "status": status,
-        "updateurl": "Y" if traveller and password else "N",
+        "updateurl": "Y",       # the key is mandatory, so updates are on
     }, None
 
 
@@ -1031,8 +1033,7 @@ def write_config_file(path, v):
         "write_header = {}".format(fixed("output", "write_header")),
         "",
         "[fleet]",
-        "travellername = {}".format(v["travellername"]),
-        "password = {}".format(v["password"]),
+        "pcappkey = {}".format(v["pcappkey"]),
         "fleetname = {}".format(v["fleetname"]),
         "fleettype = {}".format(v["fleettype"]),
         "status = {}".format(v["status"]),
@@ -1174,15 +1175,25 @@ def run_config_gui(config_path):
     combos = []
     next_row = [0]
 
-    def limit(var, max_len=None, digits_only=False):
-        """Cap length / strip non-digits as the user types or pastes."""
+    def limit(var, max_len=None, digits_only=False, alnum_only=False,
+              on_change=None):
+        """
+        Cap length / strip disallowed characters as the user types or pastes,
+        then call on_change() (if given) with the cleaned value in place.
+        """
         def clean(*_):
             text = var.get()
-            fixed_text = re.sub(r"[^0-9]", "", text) if digits_only else text
+            fixed_text = text
+            if digits_only:
+                fixed_text = re.sub(r"[^0-9]", "", fixed_text)
+            if alnum_only:
+                fixed_text = re.sub(r"[^A-Za-z0-9]", "", fixed_text)
             if max_len is not None:
                 fixed_text = fixed_text[:max_len]
             if fixed_text != text:
                 var.set(fixed_text)
+            if on_change is not None:
+                on_change()
         var.trace_add("write", clean)
 
     def label(text):
@@ -1208,12 +1219,13 @@ def run_config_gui(config_path):
         entries.append(widget)
         return var, widget
 
-    def text_row(text, key, max_len=None, digits_only=False):
+    def text_row(text, key, max_len=None, digits_only=False, alnum_only=False,
+                 on_change=None):
         label(text)
         var, widget = entry(form, key)
         widget.grid(row=next_row[0], column=1, sticky="ew", pady=(7, 0),
                     ipady=3)
-        limit(var, max_len, digits_only)
+        limit(var, max_len, digits_only, alnum_only, on_change)
         next_row[0] += 1
         return widget
 
@@ -1236,26 +1248,12 @@ def run_config_gui(config_path):
          "NMSLocationLog.txt")
     text_row("Interval (minutes) *", "interval", max_len=4, digits_only=True)
     hint("Whole minutes, {} or more.".format(MIN_INTERVAL_MINUTES))
-    text_row("Traveller Name", "travellername", TEXT_FIELD_MAX)
-
-    label("Password")
-    password_frame = tk.Frame(form, bg=COLOR_BLACK)
-    password_frame.grid(row=next_row[0], column=1, sticky="ew", pady=(7, 0))
-    password_var, password_entry = entry(password_frame, "password", show="*")
-    password_entry.pack(side="left", fill="x", expand=True, ipady=3)
-    limit(password_var, TEXT_FIELD_MAX)
-    show_password = tk.IntVar(value=0)
-    tk.Checkbutton(
-        password_frame, text="Show", variable=show_password, bd=0,
-        command=lambda: password_entry.configure(
-            show="" if show_password.get() else "*"),
-        bg=COLOR_BLACK, fg=COLOR_LABEL, activebackground=COLOR_BLACK,
-        activeforeground=COLOR_LABEL, selectcolor=COLOR_BLACK,
-        highlightthickness=0, font=body_font).pack(side="left", padx=(10, 0))
-    next_row[0] += 1
-
+    text_row("PC App Key *", "pcappkey", PC_APP_KEY_LENGTH, alnum_only=True,
+             on_change=lambda: refresh_save_button())
+    hint("Exactly {} letters and numbers. SAVE AND RUN stays disabled until "
+         "it is valid.".format(PC_APP_KEY_LENGTH))
     text_row("Fleet Name", "fleetname", TEXT_FIELD_MAX)
-    hint("Leave blank to use the Traveller Name.")
+    hint("Optional. Sent as Null if left blank.")
     combo_row("Fleet Type", "fleettype", FLEET_TYPES)
     combo_row("Status", "status", STATUS_CHOICES)
 
@@ -1290,6 +1288,8 @@ def run_config_gui(config_path):
         root.destroy()
 
     def on_save():
+        if not is_valid_pc_app_key(variables["pcappkey"].get().strip()):
+            return                         # the button is disabled; belt and braces
         if not state["editing"]:
             state["action"] = "run"        # nothing changed: keep the file as is
             root.destroy()
@@ -1329,10 +1329,20 @@ def run_config_gui(config_path):
     button_row = tk.Frame(content, bg=COLOR_BLACK)
     button_row.pack(pady=(6, 0))
     edit_button = make_button("EDIT", on_edit)
-    make_button("SAVE AND RUN", on_save)
+    save_button = make_button("SAVE AND RUN", on_save)
     make_button("ABORT", on_abort)
     if not locked_at_start:
         edit_button.pack_forget()      # nothing is locked, so no EDIT needed
+
+    def refresh_save_button(*_):
+        """SAVE AND RUN is only available while the PC App Key is valid."""
+        valid = is_valid_pc_app_key(variables["pcappkey"].get().strip())
+        save_button.configure(state="normal" if valid else "disabled")
+
+    refresh_save_button()
+    if locked_at_start and str(save_button.cget("state")) == "disabled":
+        message.set("No valid PC App Key is saved. Press EDIT and enter your "
+                    "{}-character key.".format(PC_APP_KEY_LENGTH))
 
     root.protocol("WM_DELETE_WINDOW", on_abort)
     set_editable(state["editing"])
@@ -1365,6 +1375,33 @@ def run_config_gui(config_path):
 # Main loop
 # --------------------------------------------------------------------------
 
+def maybe_send_fleet_update(cfg, state, save, addr):
+    """
+    Send the fleet-tracker URL only when the galaxy or the galactic coordinate
+    differs from the last location the server received. Changes to anything
+    else (planet, notes text) do not trigger a send, and neither does the log
+    setting log_only_on_change.
+
+    If the server never answers (PC offline, timeout), the location is not
+    marked as sent, so it is tried again at the next check. Any HTTP answer,
+    even an error status, counts as delivered and is not repeated.
+    """
+    if cfg.update_url != "Y":
+        return
+
+    location = (addr["RealityIndex"], galactic_coordinates(addr))
+    if location == state.get("last_sent"):
+        say("Galaxy and coordinates unchanged - fleet update not sent.")
+        return
+
+    notes = extract_notes(save, cfg) or "Null"
+    if send_fleet_update(cfg, addr, notes):
+        state["last_sent"] = location
+    else:
+        say("No response from the fleet server; will try this location again "
+            "at the next check.", "WARN")
+
+
 def do_one_cycle(cfg, state):
     try:
         save_path = find_latest_save(cfg)
@@ -1393,20 +1430,16 @@ def do_one_cycle(cfg, state):
                  addr["VoxelZ"], addr["SolarSystemIndex"], addr["PlanetIndex"])
     if cfg.log_only_on_change and signature == state.get("last"):
         say("Location unchanged - not logged.")
-        return
-    state["last"] = signature
+    else:
+        state["last"] = signature
+        line = build_line(cfg, save_path, addr)
+        try:
+            append_log(cfg, line)
+            say("Logged: " + line)
+        except Exception as exc:
+            say("Could not write to log file: {}".format(exc), "ERROR")
 
-    line = build_line(cfg, save_path, addr)
-    try:
-        append_log(cfg, line)
-    except Exception as exc:
-        say("Could not write to log file: {}".format(exc), "ERROR")
-        return
-    say("Logged: " + line)
-
-    if cfg.update_url == "Y":
-        notes = extract_notes(save, cfg) or "Null"
-        send_fleet_update(cfg, addr, notes)
+    maybe_send_fleet_update(cfg, state, save, addr)
 
 
 def base_dir():
